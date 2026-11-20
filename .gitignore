@@ -54,3 +54,6 @@ htmlcov/
 
 # Local paper workspace (datasets, notebooks, subprojects; not in the bundle)
 TEMPORAL/
+
+# graphify knowledge graph (local, regenerated with `graphify extract . --code-only`)
+graphify-out/
