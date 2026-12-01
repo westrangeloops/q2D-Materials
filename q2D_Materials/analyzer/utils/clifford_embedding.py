@@ -23,7 +23,7 @@ from numba import jit, prange
 # Numba-optimized core functions (compiled to machine code)
 # ============================================================================
 
-@jit(nopython=True, fastmath=True)
+@jit(nopython=True, fastmath=True, cache=True)
 def embed_to_6d_numba(coords, cell_lengths):
     """
     Numba-optimized embedding of 3D coordinates to 6D Clifford torus space.
@@ -61,7 +61,7 @@ def embed_to_6d_numba(coords, cell_lengths):
     return out
 
 
-@jit(nopython=True, fastmath=True)
+@jit(nopython=True, fastmath=True, cache=True)
 def clifford_distance_one_to_one_numba(coord1_6d, coord2_6d):
     """
     Calculate distance between two 6D points (Numba-optimized).
@@ -89,7 +89,7 @@ def clifford_distance_one_to_one_numba(coord1_6d, coord2_6d):
     return np.sqrt(d_sq)
 
 
-@jit(nopython=True, fastmath=True)
+@jit(nopython=True, fastmath=True, cache=True)
 def clifford_distance_one_to_many_numba(coord1_6d, coords2_6d):
     """
     Calculate distances from one 6D point to many 6D points (Numba-optimized).
@@ -123,7 +123,7 @@ def clifford_distance_one_to_many_numba(coord1_6d, coords2_6d):
     return distances
 
 
-@jit(nopython=True, parallel=True, fastmath=True)
+@jit(nopython=True, parallel=True, fastmath=True, cache=True)
 def calc_clifford_distances_numba(coords_6d):
     """
     Calculate full N×N pairwise distance matrix (Numba-optimized, parallel).
@@ -156,7 +156,7 @@ def calc_clifford_distances_numba(coords_6d):
     return dist_mat
 
 
-@jit(nopython=True, fastmath=True)
+@jit(nopython=True, fastmath=True, cache=True)
 def _get_unwrapped_vector(c_origin, c_target, cell):
     """
     Helper: Calculates the shortest 3D vector using phase unwrapping.
@@ -205,7 +205,7 @@ def _get_unwrapped_vector(c_origin, c_target, cell):
     return vec
 
 
-@jit(nopython=True, fastmath=True)
+@jit(nopython=True, fastmath=True, cache=True)
 def clifford_angle_numba(p1_6d, center_6d, p2_6d, cell_lengths):
     """
     Calculate EXACT physical bond angle P1-Center-P2 using phase unwrapping.
@@ -265,7 +265,7 @@ def clifford_angle_numba(p1_6d, center_6d, p2_6d, cell_lengths):
     return np.degrees(np.arccos(cosine))
 
 
-@jit(nopython=True, fastmath=True)
+@jit(nopython=True, fastmath=True, cache=True)
 def unwrap_relative_coordinate_numba(ref_3d, target_3d, cell_lengths):
     """
     Unwrap target coordinate relative to reference using phase difference (Numba-optimized).

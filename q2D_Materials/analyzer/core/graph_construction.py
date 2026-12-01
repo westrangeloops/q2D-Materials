@@ -989,7 +989,7 @@ def _create_molecular_connections(G, atom_positions, atom_symbols, neighbor_indi
     cell : np.ndarray
         Unit cell matrix (3x3)
     valid_molecule : list, optional
-        Valid molecule element symbols. Defaults to ['C', 'H', 'O', 'N', 'S']
+        Valid molecule element symbols. Defaults to ['C', 'H', 'O', 'N', 'S', 'P']
     """
     from ...utils.properties.atomic_properties import determine_hybridization
 
@@ -1011,7 +1011,7 @@ def _create_molecular_connections(G, atom_positions, atom_symbols, neighbor_indi
 
     # Use API parameter instead of hardcoded set
     if valid_molecule is None:
-        valid_molecule = ['C', 'H', 'O', 'N', 'S']
+        valid_molecule = ['C', 'H', 'O', 'N', 'S', 'P']
     molecule_elements = set(valid_molecule)
     molecule_indices = {i for i, sym in enumerate(atom_symbols) if sym in molecule_elements}
     # Halogens that are not octahedral ligands can be covalent substituents of a

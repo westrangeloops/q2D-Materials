@@ -98,20 +98,154 @@ def _count_cationic_groups(graph: nx.Graph, spacer) -> tuple:
     return nx.number_connected_components(groups), has_nn_bond
 
 
+# Nominal oxidation states of metals in halide perovskites and related salts.
+PEROVSKITE_OXIDATION_STATES = {
+    **{e: 2 for e in ('Pb', 'Sn', 'Ge', 'Cu', 'Mn', 'Cd', 'Fe', 'Zn', 'Pd', 'Hg', 'Co', 'Ni')},
+    **{e: 3 for e in ('Bi', 'Sb', 'In')},
+    **{e: 1 for e in ('Cs', 'Rb', 'K', 'Na', 'Ag', 'Tl', 'Li')},
+}
+_HALOGENS = {'F', 'Cl', 'Br', 'I'}
+_NONMETALS = {'H', 'C', 'N', 'O', 'S', 'P', 'B', 'Se', 'Te', 'Si'} | _HALOGENS
+CHARGE_TOLERANCE = 0.2
+
+
+def _split_site_weights(atoms, partner: float = 2.0) -> list:
+    """Per-atom weights for ion counting.
+
+    A partially occupied atom counts by its occupancy only when another partial
+    atom of the same element lies within ``partner`` Å: the two are alternative
+    positions of one disordered ion. Every other atom counts as 1, including
+    isolated partial sites, whose occupancy is often a bookkeeping artefact of
+    expanded (P1) CIFs.
+    """
+    n = len(atoms)
+    occ = atoms.arrays.get('occupancy') if hasattr(atoms, 'arrays') else None
+    if occ is None or len(occ) != n:
+        return [1.0] * n
+    occ = [float(x) for x in occ]
+    weights = [1.0] * n
+    if not any(o < 0.99 for o in occ):
+        return weights
+    from ase.neighborlist import neighbor_list
+    probe = atoms.copy()
+    probe.pbc = True
+    symbols = atoms.get_chemical_symbols()
+    ii, jj = neighbor_list('ij', probe, partner)
+    for i, j in zip(ii, jj):
+        if i != j and symbols[i] == symbols[j] and occ[i] < 0.99 and occ[j] < 0.99:
+            weights[i] = occ[i]
+    return weights
+
+
+def _molecule_atoms(graph: nx.Graph) -> list:
+    """``(node_type, [atom indices])`` for every a_site / spacer node of the graph."""
+    molecules = []
+    for node, data in graph.nodes(data=True):
+        if data.get('node_type') not in ('a_site', 'spacer'):
+            continue
+        indices = []
+        for neighbor in graph.neighbors(node):
+            edge = graph.get_edge_data(node, neighbor) or {}
+            ndata = graph.nodes.get(neighbor, {})
+            if (edge.get('edge_type') == 'contains' and ndata.get('node_type') == 'atom'
+                    and ndata.get('vasp_index') is not None):
+                indices.append(ndata['vasp_index'])
+        molecules.append((data['node_type'], indices))
+    return molecules
+
+
+def _molecule_role(graph: nx.Graph, symbols: list, indices: list) -> str:
+    """'cation', 'pseudohalide' (SCN⁻) or 'neutral' for one organic molecule.
+
+    Cations carry N (ammonium, iminium, pyridinium…), P (phosphonium) or S without
+    an S–O bond (sulfonium). S–C–N with no H is thiocyanate. Molecules with
+    neither (H₂O, DMSO and other sulfoxides, neutral solvents) are neutral.
+    """
+    counts = {}
+    for i in indices:
+        counts[symbols[i]] = counts.get(symbols[i], 0) + 1
+    if counts == {'C': 1, 'N': 1, 'S': 1}:
+        return 'pseudohalide'
+    if counts.get('N') or counts.get('P'):
+        return 'cation'
+    if counts.get('S'):
+        s_nodes = [f'atom_{i}' for i in indices if symbols[i] == 'S']
+        o_bonded = any(
+            graph.nodes.get(nb, {}).get('symbol') == 'O'
+            and (graph.get_edge_data(s, nb) or {}).get('edge_type') == 'bonded_to'
+            for s in s_nodes if s in graph for nb in graph.neighbors(s)
+        )
+        return 'neutral' if o_bonded else 'cation'
+    return 'neutral'
+
+
+def _spacer_charge_balance(graph: nx.Graph, atoms, tolerance: float = CHARGE_TOLERANCE) -> dict:
+    """Charge each spacer must carry for the cell to be neutral.
+
+    q = -(halide + pseudohalide + metal charge) - (organic A-site cations, +1 each),
+    divided by the number of cationic spacer molecules. q ≈ 1 → 'rp', q ≈ 2 → 'dj',
+    otherwise 'inconclusive' (non-integer, another integer such as a +3 trication,
+    an unknown metal, or no cationic spacer). Halide and metal ions are weighted with
+    :func:`_split_site_weights`; molecules count once each.
+    """
+    symbols = atoms.get_chemical_symbols()
+    weights = _split_site_weights(atoms)
+    organic_atoms = set()
+    pseudohalide = 0.0
+    n_a_sites = n_spacers = n_neutral = 0
+    for node_type, indices in _molecule_atoms(graph):
+        elements = {symbols[i] for i in indices}
+        if not elements & {'C', 'N'}:
+            continue  # isolated atom (Cs, free halide…): counted by element below
+        organic_atoms.update(indices)
+        role = _molecule_role(graph, symbols, indices)
+        if role == 'pseudohalide':
+            pseudohalide -= 1
+        elif role == 'neutral':
+            n_neutral += 1
+        elif node_type == 'a_site':
+            n_a_sites += 1
+        else:
+            n_spacers += 1
+    halide = -sum(weights[i] for i, s in enumerate(symbols) if s in _HALOGENS and i not in organic_atoms)
+    unknown = sorted({s for s in symbols if s not in _NONMETALS and s not in PEROVSKITE_OXIDATION_STATES})
+    metal = sum(PEROVSKITE_OXIDATION_STATES.get(s, 0) * weights[i]
+                for i, s in enumerate(symbols) if s not in _NONMETALS)
+    result = {
+        'q': None, 'verdict': 'inconclusive', 'halide_charge': round(halide, 3),
+        'pseudohalide_charge': pseudohalide, 'metal_charge': round(metal, 3),
+        'n_spacers': n_spacers, 'n_organic_a_sites': n_a_sites, 'n_neutral_molecules': n_neutral,
+        'unknown_metals': unknown,
+    }
+    if unknown or n_spacers == 0:
+        return result
+    q = (-(halide + pseudohalide + metal) - n_a_sites) / n_spacers
+    result['q'] = round(q, 3)
+    if abs(q - 1) <= tolerance:
+        result['verdict'] = 'rp'
+    elif abs(q - 2) <= tolerance:
+        result['verdict'] = 'dj'
+    return result
+
+
 def _infer_structure_type_from_graph(
     slab_info: dict,
     spacers: list,
     cell: np.ndarray,
     graph: nx.Graph = None,
     octahedra: list = None,
+    atoms=None,
+    report: dict = None,
 ) -> str:
     """
     Infer structure type from slab information.
-    
+
     Classification priority:
     1. Check for octahedra - bulk needs at least one
     2. Check for terminal X atoms - monolayer should have no terminal X
-    3. Classify DJ/RP based on NH3 count in spacers (2+ NH3 = DJ, 1 NH3 = RP)
+    3. Classify DJ/RP: charge per spacer from charge balance with the inorganic
+       framework (+1 → RP, +2 → DJ) when ``atoms`` is given; otherwise, or when
+       the charge is not +1/+2, the cationic-group vote (2+ groups = DJ).
     4. Default to bulk if not others
     
     Parameters
@@ -126,7 +260,13 @@ def _infer_structure_type_from_graph(
         Structural graph (needed for terminal X detection)
     octahedra : list, optional
         List of octahedra information (needed for bulk check)
-        
+    atoms : ase.Atoms, optional
+        The analysed structure (with ``arrays['occupancy']`` when read from a
+        CIF); enables the charge-balance rule.
+    report : dict, optional
+        Filled with the DJ/RP decision details (charge per spacer ``q``, both
+        verdicts, ``rule_conflict``, ``charge_inconsistent``) when DJ/RP is decided.
+
     Returns
     -------
     str
@@ -298,11 +438,32 @@ def _infer_structure_type_from_graph(
             rp_count = legacy_votes.count('rp')
 
         if dj_count > rp_count:
-            return 'dj'
+            group_label = 'dj'
         elif rp_count > dj_count:
-            return 'rp'
+            group_label = 'rp'
         else:
-            return 'dj' if dj_count > 0 else 'bulk'
+            group_label = 'dj' if dj_count > 0 else 'bulk'
+
+        # Step 4: charge balance with the inorganic framework decides RP (+1 per
+        # spacer) vs DJ (+2); the cationic-group vote above is the cross-check and
+        # the fallback when the charge is not +1 or +2.
+        if atoms is None or graph is None:
+            if report is not None:
+                report.update(group_verdict=group_label, charge_verdict=None,
+                              rule_conflict=False, charge_inconsistent=None)
+            return group_label
+        balance = _spacer_charge_balance(graph, atoms)
+        verdict = balance['verdict']
+        label = verdict if verdict in ('rp', 'dj') else group_label
+        if report is not None:
+            report.update(balance)
+            report.update(
+                group_verdict=group_label,
+                charge_verdict=verdict,
+                rule_conflict=verdict in ('rp', 'dj') and verdict != group_label,
+                charge_inconsistent=verdict not in ('rp', 'dj'),
+            )
+        return label
     
     elif n_slabs > 1:
         # Multiple slabs but no spacers detected

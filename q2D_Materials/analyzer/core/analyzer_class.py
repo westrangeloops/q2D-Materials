@@ -139,6 +139,7 @@ class q2D_analyzer:
         self._stacks_info = None
         self._octahedra_info = None
         self._slabs = None
+        self._classification_report = None
 
         return self
     
@@ -153,7 +154,7 @@ class q2D_analyzer:
         octahedra_edges: List[int] = None,  # Valid edge counts (default: [6], can add 4)
         octahedra_centers: Optional[List[str]] = None,  # Valid B-site atoms (default: auto-detect)
         valid_halogen: Optional[List[str]] = None,  # Valid halogens (default: ['F','Cl','Br','I','O'])
-        valid_molecule: Optional[List[str]] = None,  # Valid molecule atoms (default: ['C','H','O','N','S'])
+        valid_molecule: Optional[List[str]] = None,  # Valid molecule atoms (default: ['C','H','O','N','S','P'])
     ) -> "q2D_analyzer":
         """
         Run full structure analysis using graph-based approach.
@@ -208,7 +209,7 @@ class q2D_analyzer:
         if valid_halogen is None:
             valid_halogen = ['Cl', 'Br', 'I']  # Default valid halogens
         if valid_molecule is None:
-            valid_molecule = ['C', 'H', 'O', 'N', 'S']  # Default molecule atoms
+            valid_molecule = ['C', 'H', 'O', 'N', 'S', 'P']  # Default molecule atoms (P: phosphonium)
 
         atom_positions = self.cell.get_positions()
         atom_symbols = self.cell.get_chemical_symbols()
@@ -357,14 +358,33 @@ class q2D_analyzer:
 
         spacers = self._get_spacers_internal()
 
-        return _infer_structure_type_from_graph(
+        report: Dict[str, Any] = {}
+        structure_type = _infer_structure_type_from_graph(
             slab_info,
             spacers,
             np.array(self.cell.get_cell()),
             graph=self._graph,
             octahedra=octahedra_info,
+            atoms=self.cell,
+            report=report,
         )
-    
+        report['type'] = structure_type
+        self._classification_report = report
+        return structure_type
+
+    def get_classification_report(self) -> Dict[str, Any]:
+        """How the structure type was decided.
+
+        For DJ/RP structures the report holds the charge per spacer ``q`` from charge
+        balance with the inorganic framework (+1 → RP, +2 → DJ), the
+        ``charge_verdict`` and the cationic-group ``group_verdict``, plus two flags:
+        ``rule_conflict`` (the two rules disagree; charge decides) and
+        ``charge_inconsistent`` (q is not +1/+2, so the group rule was used). For
+        other structure types only ``type`` is set.
+        """
+        self._ensure_analyzed()
+        return dict(getattr(self, '_classification_report', None) or {'type': self._structure_type})
+
     def _get_spacers_internal(self) -> List[Atoms]:
         """Internal method to get spacers without analyzed check."""
         spacers = []

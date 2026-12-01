@@ -62,7 +62,12 @@ def test_ase_loader_annotates_occupancy():
 def test_cleaning_is_off_by_default():
     analyzer = _analyze(590, clean=False)
     assert analyzer._structure_cleanup["disorder_cleanup"] is None
-    assert analyzer.structure_type == "dj"  # disordered NH3 read as a diamine
+    report = analyzer.get_classification_report()
+    # Without cleaning, the NH3 disordered over two ring carbons still looks like a
+    # diamine to the group rule, but charge balance (+1 per spacer) gets RP.
+    assert report["group_verdict"] == "dj"
+    assert report["type"] == "rp"
+    assert report["rule_conflict"] is True
 
 
 @pytest.mark.parametrize(
@@ -104,3 +109,49 @@ def test_single_delocalised_cation_is_rp(entry):
 @pytest.mark.parametrize("entry, expected_type", [(1, "rp"), (40, "dj")])
 def test_reference_rp_dj_unchanged(entry, expected_type):
     assert _analyze(entry).structure_type == expected_type
+
+
+# --- DJ/RP rule: charge balance with the inorganic framework -----------------
+
+@pytest.mark.parametrize(
+    "entry, expected_type, q",
+    [
+        (1, "rp", 1.0),     # butylammonium
+        (40, "dj", 2.0),    # 1,12-dodecanediammonium
+        (687, "rp", 1.0),   # neutral benzothiadiazole N must not count as a cation
+        (602, "rp", 1.0),   # nitrile N is not cationic
+        (571, "dj", 2.0),   # biguanidinium dication (one N-C-N-C-N group)
+        (157, "rp", 1.0),   # iodide split over two half-occupied sites counts once
+        (189, "rp", 1.0),   # isolated 0.5-occupancy sites in a P1 file count as full atoms
+    ],
+)
+def test_charge_balance_decides_rp_dj(entry, expected_type, q):
+    report = _analyze(entry).get_classification_report()
+    assert report["type"] == expected_type
+    assert report["q"] == pytest.approx(q, abs=0.05)
+    assert report["charge_inconsistent"] is False
+
+
+def test_phosphonium_spacer_keeps_phosphorus():
+    analyzer = _analyze(110)
+    assert "C6H14P" in _spacer_formulas(analyzer)
+    assert analyzer.get_classification_report()["q"] == pytest.approx(1.0, abs=0.05)
+
+
+def test_thiocyanate_is_a_pseudohalide_anion():
+    report = _analyze(561).get_classification_report()
+    assert report["pseudohalide_charge"] < 0
+    assert report["type"] == "rp"
+
+
+def test_sulfoxide_solvent_is_neutral():
+    report = _analyze(227).get_classification_report()
+    assert report["n_neutral_molecules"] > 0  # DMSO
+    assert report["type"] == "dj"             # 4,4'-bipyridinium dication
+
+
+def test_non_rp_dj_charge_is_flagged():
+    report = _analyze(708).get_classification_report()  # +3 trication
+    assert report["q"] == pytest.approx(3.0, abs=0.05)
+    assert report["charge_inconsistent"] is True
+    assert report["type"] == report["group_verdict"]
