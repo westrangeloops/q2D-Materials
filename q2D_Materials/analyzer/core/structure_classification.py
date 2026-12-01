@@ -54,6 +54,50 @@ def _min_spacer_nn_path_length(graph: nx.Graph, spacer) -> int | None:
     return min_len
 
 
+def _count_cationic_groups(graph: nx.Graph, spacer) -> tuple:
+    """Count cationic N groups in a spacer and detect spurious N–N bonds.
+
+    N atoms joined by a bonded path of at most two bonds belong to one cationic
+    group, so an amidinium/guanidinium/isothiouronium N–C–N unit counts once.
+    A spacer with two or more groups bridges slabs (DJ); with one it is an RP cation.
+
+    Returns
+    -------
+    (n_groups, has_nn_bond)
+        ``n_groups`` is None when the spacer cannot be mapped onto the graph.
+        ``has_nn_bond`` is True when two N atoms are directly bonded, which in
+        these structures means two cations fused by a spurious bond.
+    """
+    if graph is None or not hasattr(spacer, 'info'):
+        return None, False
+    indices = spacer.info.get('original_indices') or []
+    atom_nodes = [f'atom_{i}' for i in indices if f'atom_{i}' in graph]
+    if not atom_nodes:
+        return None, False
+    n_nodes = [n for n in atom_nodes if graph.nodes[n].get('symbol') == 'N']
+    if not n_nodes:
+        return 0, False
+
+    subgraph = nx.Graph()
+    subgraph.add_nodes_from(atom_nodes)
+    for u in atom_nodes:
+        for v in graph.neighbors(u):
+            if v in subgraph and (graph.get_edge_data(u, v) or {}).get('edge_type') == 'bonded_to':
+                subgraph.add_edge(u, v)
+
+    has_nn_bond = any(
+        subgraph.has_edge(a, b) for i, a in enumerate(n_nodes) for b in n_nodes[i + 1:]
+    )
+    groups = nx.Graph()
+    groups.add_nodes_from(n_nodes)
+    for i, a in enumerate(n_nodes):
+        lengths = nx.single_source_shortest_path_length(subgraph, a, cutoff=2)
+        for b in n_nodes[i + 1:]:
+            if b in lengths:
+                groups.add_edge(a, b)
+    return nx.number_connected_components(groups), has_nn_bond
+
+
 def _infer_structure_type_from_graph(
     slab_info: dict,
     spacers: list,
@@ -195,26 +239,37 @@ def _infer_structure_type_from_graph(
     
     elif n_spacers > 0:
         # Step 3: Classify DJ/RP based on spacer nitrogen connectivity.
-        # DJ: ≥2 N atoms covalently linked with path length ≥3 (N–X–X–N…).
-        # RP: monofunctional (1 N), or ≥2 N with path length <3 (false merge
-        # of two monoammonium cations from loose organic bonding).
-        
+        # DJ: ≥2 cationic N groups (N atoms ≥3 bonds apart belong to different
+        # groups; an N–C–N amidinium/guanidinium unit is one group).
+        # RP: one cationic group.
+        # Spacers whose N atoms are directly bonded are two cations fused by a
+        # spurious bond (disordered / H-less CIFs): they do not vote, unless no
+        # spacer can vote, in which case the previous minimum-path rule is used.
+
         dj_count = 0
         rp_count = 0
-        
+        legacy_votes = []
+
         for spacer in spacers:
             nh3_count = 0
 
-            # Prefer geometry: N count + covalent N–N path in the structural graph.
+            # Prefer geometry: cationic groups in the structural graph.
             # Raw nh3_count from identify_backbone is often inflated (e.g. 8–12) or
             # zero on merged RP pairs, so do not trust it alone for DJ/RP.
             if graph is not None:
                 n_count = spacer.get_chemical_symbols().count('N')
-                nn_path = _min_spacer_nn_path_length(graph, spacer)
-                if n_count >= 2 and nn_path is not None and nn_path >= 3:
-                    nh3_count = 2
-                elif n_count >= 1:
-                    nh3_count = 1
+                if n_count >= 1:
+                    n_groups, merged = _count_cationic_groups(graph, spacer)
+                    spacer.info['n_cationic_groups'] = n_groups
+                    spacer.info['merged'] = merged
+                    if merged:
+                        nn_path = _min_spacer_nn_path_length(graph, spacer)
+                        legacy_votes.append(
+                            'dj' if n_count >= 2 and nn_path is not None and nn_path >= 3 else 'rp'
+                        )
+                        continue
+                    if n_groups is not None:
+                        nh3_count = 2 if n_groups >= 2 else 1
 
             # Fallback when no graph: attachments / stored nh3_count
             if nh3_count == 0 and hasattr(spacer, 'info'):
@@ -237,7 +292,11 @@ def _infer_structure_type_from_graph(
                     dj_count += 1
                 else:
                     rp_count += 1
-        
+
+        if dj_count == 0 and rp_count == 0 and legacy_votes:
+            dj_count = legacy_votes.count('dj')
+            rp_count = legacy_votes.count('rp')
+
         if dj_count > rp_count:
             return 'dj'
         elif rp_count > dj_count:

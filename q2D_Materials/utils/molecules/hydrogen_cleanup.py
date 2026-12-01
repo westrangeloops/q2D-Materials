@@ -22,10 +22,11 @@ def _nearest_heavy(atoms: Atoms, h_idx: int, heavy_indices: List[int]) -> Option
 
 
 def _get_occupancies(atoms: Atoms) -> Optional[np.ndarray]:
-    """Return per-atom float occupancies if ASE stored a numeric array, else None.
+    """Return per-atom float occupancies, or None when the structure carries none.
 
-    ASE CIF readers often put a label→occupancy *dict* in ``atoms.info['occupancy']``;
-    that is not usable as a per-index array and must be ignored.
+    Reads ``atoms.arrays['occupancy']``, which :func:`annotate_site_occupancies`
+    fills from the CIF (ASE stores occupancies per asymmetric-unit row in an
+    ``info`` dict, which is not usable per atom on its own).
     """
     if "occupancy" in getattr(atoms, "arrays", {}):
         raw = np.asarray(atoms.arrays["occupancy"])
@@ -36,6 +37,61 @@ def _get_occupancies(atoms: Atoms) -> Optional[np.ndarray]:
         if occ.shape == (len(atoms),):
             return occ
     return None
+
+
+def annotate_site_occupancies(atoms: Atoms) -> Atoms:
+    """Add per-atom ``occupancy`` and ``site_label`` arrays to an ASE-read CIF structure.
+
+    ASE keeps occupancies as ``info['occupancy'] = {row: {symbol: occ}}`` keyed by
+    asymmetric-unit row, and maps every expanded atom to its row through
+    ``arrays['spacegroup_kinds']``. Combining both gives the occupancy of each atom and
+    a label shared by all symmetry copies of one CIF site. Atoms without that
+    information get occupancy 1.0 and a per-atom label. Modifies and returns ``atoms``.
+    """
+    n = len(atoms)
+    if "occupancy" in atoms.arrays and "site_label" in atoms.arrays:
+        return atoms
+    occ = np.ones(n, dtype=float)
+    labels = np.array([f"atom{i}" for i in range(n)], dtype=object)
+    info_occ = atoms.info.get("occupancy") if isinstance(atoms.info, dict) else None
+    kinds = atoms.arrays.get("spacegroup_kinds")
+    if isinstance(info_occ, dict) and kinds is not None and len(kinds) == n:
+        symbols = atoms.get_chemical_symbols()
+        for i, kind in enumerate(kinds):
+            row = info_occ.get(str(int(kind)), {})
+            if symbols[i] in row:
+                occ[i] = float(row[symbols[i]])
+            labels[i] = f"site{int(kind)}"
+    atoms.arrays["occupancy"] = occ
+    atoms.arrays["site_label"] = labels.astype(str)
+    return atoms
+
+
+def read_cif_pymatgen(path: str) -> List[Atoms]:
+    """Read every structure in a CIF with pymatgen, for files ASE cannot parse.
+
+    pymatgen tolerates non-standard Hermann–Mauguin symbols (``P2(1)/c``,
+    ``C m c a``) that make ``ase.io.read`` fail. Mixed-species sites keep their
+    majority species. Each returned Atoms carries ``occupancy`` and ``site_label``
+    arrays like :func:`annotate_site_occupancies`.
+    """
+    from pymatgen.io.cif import CifParser
+
+    parser = CifParser(path, occupancy_tolerance=100, site_tolerance=1e-3)
+    structures = parser.parse_structures(primitive=False, check_occu=False)
+    out = []
+    for st in structures:
+        symbols, occ, labels = [], [], []
+        for i, site in enumerate(st):
+            sp, amount = max(site.species.items(), key=lambda kv: kv[1])
+            symbols.append(sp.symbol)
+            occ.append(float(amount))
+            labels.append(str(getattr(site, "label", None) or f"atom{i}"))
+        atoms = Atoms(symbols=symbols, positions=st.cart_coords, cell=st.lattice.matrix, pbc=True)
+        atoms.arrays["occupancy"] = np.array(occ, dtype=float)
+        atoms.arrays["site_label"] = np.array(labels, dtype=str)
+        out.append(atoms)
+    return out
 
 
 def _cluster_representative_position(
@@ -190,13 +246,27 @@ def select_cif_atoms(
     -------
     atoms : Atoms
     meta : dict
-        ``cif_blocks_considered``, ``selected_halogens``
+        ``cif_blocks_considered``, ``selected_halogens``, ``loader`` (``"ase"`` or
+        ``"pymatgen"`` when ASE cannot parse the file)
     """
     from ase.io import read
 
-    structures = read(path, index=":")
-    if not isinstance(structures, list):
-        structures = [structures]
+    try:
+        structures = read(path, index=":")
+        if not isinstance(structures, list):
+            structures = [structures]
+        structures = [annotate_site_occupancies(a) for a in structures if len(a) > 0]
+        if not structures:
+            raise ValueError(f"ASE found no atoms in {path}")
+        loader = "ase"
+    except Exception as ase_error:
+        try:
+            structures = read_cif_pymatgen(path)
+        except Exception:
+            raise ase_error
+        if not structures:
+            raise ase_error
+        loader = "pymatgen"
 
     hint_text = (hint or path).lower()
     want_i = any(tok in hint_text for tok in ("pbi", "sni", "gei", "i4", "i7", "i10", "i13", "i16"))
@@ -221,6 +291,7 @@ def select_cif_atoms(
     chosen = max(structures, key=score)
     syms = chosen.get_chemical_symbols()
     meta = {
+        "loader": loader,
         "cif_blocks_considered": len(structures),
         "selected_halogens": {
             "I": syms.count("I"),
@@ -236,12 +307,17 @@ def prepare_experimental_structure(
     *,
     hint: Optional[str] = None,
     h_cutoff: float = DEFAULT_H_MERGE_CUTOFF,
+    clean_disorder: bool = False,
 ) -> Tuple[Atoms, Dict[str, Any]]:
     """Build an analysis-ready approximate structure from an experimental CIF/Atoms.
 
     Pipeline:
-    1. If ``source`` is a CIF path, select the best data block.
-    2. Merge near-duplicate hydrogens (same parent, H–H < ``h_cutoff``).
+    1. If ``source`` is a CIF path, select the best data block (pymatgen fallback
+       when ASE cannot parse it).
+    2. Optionally (``clean_disorder=True``) resolve partial occupancy into one
+       disorder component, see
+       :func:`q2D_Materials.utils.molecules.disorder_cleanup.clean_partial_occupancy`.
+    3. Merge near-duplicate hydrogens (same parent, H–H < ``h_cutoff``).
 
     Parameters
     ----------
@@ -251,6 +327,9 @@ def prepare_experimental_structure(
         Filename/compound hint for halogen block selection (defaults to path)
     h_cutoff : float
         Max H–H distance (Å) for a duplicate site (default 0.01 Å)
+    clean_disorder : bool
+        Resolve partially occupied sites into one disorder component before
+        analysis (default False: atoms are kept as read).
 
     Returns
     -------
@@ -265,11 +344,22 @@ def prepare_experimental_structure(
         "cif_blocks_considered": 1,
         "selected_halogens": {},
         "source_type": None,
+        "loader": None,
+        "disorder_cleanup": None,
     }
+
+    def _clean(atoms: Atoms) -> Atoms:
+        if not clean_disorder:
+            return atoms
+        from .disorder_cleanup import clean_partial_occupancy
+
+        atoms, disorder_report = clean_partial_occupancy(atoms)
+        report["disorder_cleanup"] = disorder_report
+        return atoms
 
     if isinstance(source, Atoms):
         report["source_type"] = "atoms"
-        cleaned, merge_report = merge_disordered_hydrogens(source.copy(), cutoff=h_cutoff)
+        cleaned, merge_report = merge_disordered_hydrogens(_clean(source.copy()), cutoff=h_cutoff)
         report.update(merge_report)
         syms = cleaned.get_chemical_symbols()
         report["selected_halogens"] = {
@@ -297,7 +387,7 @@ def prepare_experimental_structure(
             "Cl": syms.count("Cl"),
         }
 
-    cleaned, merge_report = merge_disordered_hydrogens(atoms, cutoff=h_cutoff)
+    cleaned, merge_report = merge_disordered_hydrogens(_clean(atoms), cutoff=h_cutoff)
     report["n_h_merged"] = merge_report["n_h_merged"]
     report["n_clusters_merged"] = merge_report["n_clusters_merged"]
     cleaned.pbc = True

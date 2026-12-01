@@ -1014,6 +1014,14 @@ def _create_molecular_connections(G, atom_positions, atom_symbols, neighbor_indi
         valid_molecule = ['C', 'H', 'O', 'N', 'S']
     molecule_elements = set(valid_molecule)
     molecule_indices = {i for i, sym in enumerate(atom_symbols) if sym in molecule_elements}
+    # Halogens that are not octahedral ligands can be covalent substituents of a
+    # spacer (C–F, C–Cl, C–Br, C–I): include them so they stay part of the molecule.
+    # Octahedral X atoms are excluded here, and a lone halide ion gets no covalent
+    # bond, so it never forms a molecule.
+    molecule_indices |= {
+        i for i, sym in enumerate(atom_symbols)
+        if sym in ('F', 'Cl', 'Br', 'I') and i not in atoms_in_octahedra
+    }
 
     molecular_connections = get_molecular_connections(full_atoms, atom_indices=molecule_indices)
 

@@ -60,7 +60,7 @@ class q2D_analyzer:
         Inferred structure type ('bulk', 'dj', 'rp', 'monolayer')
     """
 
-    def __init__(self, source: Optional[Union[str, Atoms]] = None):
+    def __init__(self, source: Optional[Union[str, Atoms]] = None, clean_disorder: bool = False):
         """
         Initialize the q2D_analyzer.
 
@@ -69,7 +69,12 @@ class q2D_analyzer:
         source : str or ase.Atoms, optional
             Path to structural file (VASP, CIF, etc.) or an ASE Atoms object.
             If provided, the structure is loaded but not analyzed automatically.
+        clean_disorder : bool, default False
+            Resolve partially occupied CIF sites into one disorder component on
+            load (see ``utils.molecules.disorder_cleanup``). What was removed is
+            reported in ``self._structure_cleanup['disorder_cleanup']``.
         """
+        self.clean_disorder = clean_disorder
         self.file_path = None
         self.experiment_name = None
         self.cell = None
@@ -87,31 +92,37 @@ class q2D_analyzer:
         if source is not None:
             self.load(source)
     
-    def load(self, source: Union[str, Atoms]) -> "q2D_analyzer":
+    def load(self, source: Union[str, Atoms], clean_disorder: Optional[bool] = None) -> "q2D_analyzer":
         """
         Load a structure from file or Atoms object.
-        
+
         Parameters
         ----------
         source : str or ase.Atoms
             Path to structural file or an ASE Atoms object
-            
+        clean_disorder : bool, optional
+            Override the instance's ``clean_disorder`` setting for this load.
+
         Returns
         -------
         q2D_analyzer
             Self, for method chaining
         """
+        if clean_disorder is None:
+            clean_disorder = getattr(self, "clean_disorder", False)
         if isinstance(source, str):
             self.file_path = source
             self.experiment_name = source.split('/')[-1].split('.')[0]
             from ...utils.molecules.hydrogen_cleanup import prepare_experimental_structure
             self.cell, self._structure_cleanup = prepare_experimental_structure(
-                source, hint=source
+                source, hint=source, clean_disorder=clean_disorder
             )
             self._n_hydrogens_merged = int(self._structure_cleanup.get("n_h_merged", 0))
         elif isinstance(source, Atoms):
             from ...utils.molecules.hydrogen_cleanup import prepare_experimental_structure
-            self.cell, self._structure_cleanup = prepare_experimental_structure(source)
+            self.cell, self._structure_cleanup = prepare_experimental_structure(
+                source, clean_disorder=clean_disorder
+            )
             self._n_hydrogens_merged = int(self._structure_cleanup.get("n_h_merged", 0))
             self.experiment_name = "atoms_input"
         else:
